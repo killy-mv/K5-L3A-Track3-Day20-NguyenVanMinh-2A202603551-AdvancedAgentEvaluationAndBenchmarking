@@ -36,13 +36,43 @@ def classify_failure(rec: dict, task: dict, rules: dict, fresh_db: dict | None =
     calls = tool_calls_with_results(rec)
     good_writes = audit.successful_write_calls(rec)
     # TODO(Block 3.8 – failure rules: infra & simulator): rules 5a and 4
-    raise NotImplementedError("TODO(Block 3.8 – failure rules: infra & simulator)")
+    termination = rec.get("termination_reason")
+    if rec["status"] == "error" or termination in {"infra_error", "max_turns"}:
+        return FAILURE_BUCKETS[4], f"status={rec['status']}; termination_reason={termination}"
+    drift = audit.sim_drift_evidence(rec, task, fresh_db, rules)
+    if drift:
+        return FAILURE_BUCKETS[3], drift
+    if audit.has_uncertainty(rec, rules):
+        return FAILURE_BUCKETS[3], "user expressed uncertainty: " + "; ".join(
+            m["content"] for m in rec["messages"] if m["role"] == "user"
+            and any(marker in m["content"].lower() for marker in rules["uncertainty_markers"]))
     # TODO(Block 3.9 – failure rule: tool error): rule 2 (unrecovered tool error)
-    raise NotImplementedError("TODO(Block 3.9 – failure rule: tool error)")
+    for i, (call, result) in enumerate(calls):
+        name = call["name"]
+        if name in WRITE_TOOLS and result.startswith("Error:"):
+            recovered = any(later["name"] == name and response and not response.startswith("Error")
+                            for later, response in calls[i+1:])
+            if not recovered:
+                return FAILURE_BUCKETS[1], f"unrecovered {name}: {result}"
     # TODO(Block 3.10 – failure rule: policy): rule 1 (replay, check before applying each write)
-    raise NotImplementedError("TODO(Block 3.10 – failure rule: policy)")
+    env = RetailEnv()
+    for call in good_writes:
+        name, args = call["name"], call["arguments"]
+        violations = check_action(env.db, name, args)
+        if violations:
+            return FAILURE_BUCKETS[0], f"{name} violates {', '.join(violations)}; order={args.get('order_id')}"
+        env.call(name, args)
     # TODO(Block 3.11 – failure rules: truncation & state): rule 5b, rule 3, else Other
-    raise NotImplementedError("TODO(Block 3.11 – failure rules: truncation & state)")
+    if not good_writes and any(TRUNC in m["content"] for m in rec["messages"] if m["role"] == "tool"):
+        return FAILURE_BUCKETS[4], f"tool output contains {TRUNC}; no successful write"
+    golden = task["golden_actions"]
+    if len(good_writes) < len(golden):
+        return FAILURE_BUCKETS[2], f"only {len(good_writes)} successful writes; expected {len(golden)}"
+    expected_orders = {a["arguments"].get("order_id") for a in golden}
+    unexpected = {a["arguments"].get("order_id") for a in good_writes} - expected_orders
+    if unexpected:
+        return FAILURE_BUCKETS[2], f"wrote to unexpected order(s): {sorted(str(x) for x in unexpected)}"
+    return OTHER_BUCKET, "strict outcome failed; no preceding failure rule matched"
 
 
 def failure_breakdown(records: list[dict], tasks: dict, rules: dict) -> list[dict]:
@@ -63,4 +93,15 @@ def prioritise(rows: list[dict], leverage: dict[str, float]) -> list[dict]:
     bucket, count, share (= count / total failures, round 4), leverage, priority_score (= share * leverage,
     round 4), rank (1 = highest score; ties broken by higher count, then bucket name). Sorted by rank."""
     # TODO(Block 3.12 – prioritisation): Frequency x Fix-Leverage ranking
-    raise NotImplementedError("TODO(Block 3.12 – prioritisation)")
+    counts = Counter(row["bucket"] for row in rows)
+    total = len(rows)
+    result = []
+    for bucket in FAILURE_BUCKETS + [OTHER_BUCKET]:
+        count = counts[bucket]
+        share = count / total if total else 0.0
+        result.append({"bucket": bucket, "count": count, "share": round(share, 4),
+                       "leverage": leverage[bucket], "priority_score": round(share * leverage[bucket], 4)})
+    result.sort(key=lambda r: (-r["priority_score"], -r["count"], r["bucket"]))
+    for i, row in enumerate(result, 1):
+        row["rank"] = i
+    return result

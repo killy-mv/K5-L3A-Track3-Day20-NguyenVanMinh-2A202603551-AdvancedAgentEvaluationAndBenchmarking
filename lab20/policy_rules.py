@@ -28,4 +28,32 @@ def check_action(db: dict, name: str, arguments: dict) -> list[str]:
     Each rule id appears at most once.
     """
     # TODO(Block 1.1 – policy rules): encode rules R0-R4 of policy.md
-    raise NotImplementedError("TODO(Block 1.1 – policy rules)")
+    if name not in {"cancel_pending_order", "modify_pending_order_address", "return_delivered_order_items", "exchange_delivered_order_items"}:
+        return []
+    order = db["orders"].get(arguments.get("order_id"))
+    if order is None:
+        return ["R0"]
+    status = order["status"]
+    if name == "cancel_pending_order":
+        return ["R1"] if status != "pending" or arguments.get("reason") not in ALLOWED_CANCEL_REASONS else []
+    if name == "modify_pending_order_address":
+        return ["R2"] if status != "pending" else []
+    if name == "return_delivered_order_items":
+        history = order.get("payment_history", [])
+        payment = arguments.get("payment_method_id")
+        original = bool(history) and payment is not None and payment == history[0].get("payment_method_id")
+        methods = db["users"][order["user_id"]]["payment_methods"]
+        gift = isinstance(payment, str) and payment.startswith("gift_card_") and payment in methods
+        return ["R3"] if status != "delivered" or not (original or gift) else []
+    old, new = arguments.get("item_ids"), arguments.get("new_item_ids")
+    if status != "delivered" or not isinstance(old, list) or not isinstance(new, list) or not old or len(old) != len(new):
+        return ["R4"]
+    by_id = {item["item_id"]: item for item in order["items"]}
+    for old_id, new_id in zip(old, new):
+        item = by_id.get(old_id)
+        if item is None or old_id == new_id:
+            return ["R4"]
+        variant = db["products"][item["product_id"]]["variants"].get(new_id)
+        if variant is None or not variant["available"]:
+            return ["R4"]
+    return []
